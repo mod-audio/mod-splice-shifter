@@ -1,0 +1,133 @@
+@prefix doap:  <http://usefulinc.com/ns/doap#>.
+@prefix epp:   <http://lv2plug.in/ns/ext/port-props#>.
+@prefix foaf:  <http://xmlns.com/foaf/0.1/>.
+@prefix lv2:   <http://lv2plug.in/ns/lv2core#>.
+@prefix mod:   <http://moddevices.com/ns/mod#>.
+@prefix rdf:   <http://www.w3.org/1999/02/22-rdf-syntax-ns#>.
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#>.
+@prefix units: <http://lv2plug.in/ns/extensions/units#>.
+
+<http://moddevices.com/plugins/mod-devel/SpliceShifterFix2>
+a lv2:Plugin, lv2:PitchPlugin;
+
+lv2:optionalFeature lv2:hardRTCapable;
+
+doap:name "Splice Shifter Fix2";
+
+doap:maintainer [
+    foaf:name "MOD Team";
+    foaf:homepage <http://moddevices.com>;
+    foaf:mbox <mailto:devel@moddevices.com>;
+];
+
+mod:brand "MOD";
+mod:label "Splice Shifter Fix2";
+
+doap:license "MIT";
+
+lv2:minorVersion 0;
+lv2:microVersion 1;
+
+rdfs:comment """
+A low-latency pitch shifter for guitar and bass, up to two octaves either way. With Step on it transposes by whole semitones, so a guitar in standard tuning plays as if tuned down or up. With Step off the Pitch knob moves smoothly, like a whammy pedal, which suits an expression pedal.
+
+It works on the waveform itself, with no spectral processing, so low bass notes shift as cleanly as high ones, and pick attacks arrive a few milliseconds late whatever the setting.
+
+*Pitch: the shift in semitones, -24 to +24.
+*Step: on, whole semitones only; off, the knob moves continuously.
+*Buffer: 30 ms is the default and works for bass. 20 ms is for guitar only (a low E on a bass does not fit). 40 and 60 ms splice less often on long notes.
+*Tonality: above this frequency the original signal is kept, so pick and string noise keep their character while the notes move. Fully up is off, a pure shift.
+*Mix: the share of the shifted signal. 100 % is the shift alone.
+
+Single notes are the cleanest. Chords work, with some beating on wide intervals; two octaves down is a grainy sub-octave effect rather than a clean shift.
+
+Variant Fix2: Fix1 plus an earlier, thinner-spread splice search (lower CPU peaks, same sound within measurement).
+
+Engine by TONE3000 (MIT licence), from the TONE3000 plugin.
+""";
+
+lv2:port
+[
+    a lv2:AudioPort, lv2:InputPort;
+    lv2:index 0;
+    lv2:symbol "In";
+    lv2:name "In";
+    lv2:shortName "In";
+],
+[
+    a lv2:AudioPort, lv2:OutputPort;
+    lv2:index 1;
+    lv2:symbol "Out";
+    lv2:name "Out";
+    lv2:shortName "Out";
+],
+[
+    a lv2:ControlPort, lv2:InputPort;
+    lv2:index 2;
+    lv2:symbol "Pitch";
+    lv2:name "Pitch";
+    lv2:shortName "Pitch";
+    lv2:default 0;
+    lv2:minimum -24;
+    lv2:maximum 24;
+    units:unit units:semitone12TET;
+],
+[
+    a lv2:ControlPort, lv2:InputPort;
+    lv2:index 3;
+    lv2:symbol "Step";
+    lv2:name "Step";
+    lv2:shortName "Step";
+    lv2:default 1;
+    lv2:minimum 0;
+    lv2:maximum 1;
+    lv2:portProperty lv2:toggled, lv2:integer;
+],
+[
+    a lv2:ControlPort, lv2:InputPort;
+    lv2:index 4;
+    lv2:symbol "Buffer";
+    lv2:name "Buffer";
+    lv2:shortName "Buffer";
+    lv2:default 1;
+    lv2:minimum 0;
+    lv2:maximum 3;
+    lv2:portProperty lv2:integer, lv2:enumeration, epp:notAutomatic;
+    lv2:scalePoint [ rdfs:label "20 ms (guitar)"; rdf:value 0 ];
+    lv2:scalePoint [ rdfs:label "30 ms"; rdf:value 1 ];
+    lv2:scalePoint [ rdfs:label "40 ms"; rdf:value 2 ];
+    lv2:scalePoint [ rdfs:label "60 ms"; rdf:value 3 ];
+],
+[
+    a lv2:ControlPort, lv2:InputPort;
+    lv2:index 5;
+    lv2:symbol "Tonality";
+    lv2:name "Tonality";
+    lv2:shortName "Tonality";
+    lv2:default 20000;
+    lv2:minimum 1000;
+    lv2:maximum 20000;
+    lv2:portProperty epp:logarithmic;
+    units:unit units:hz;
+    lv2:scalePoint [ rdfs:label "Off"; rdf:value 20000 ];
+],
+[
+    a lv2:ControlPort, lv2:InputPort;
+    lv2:index 6;
+    lv2:symbol "Mix";
+    lv2:name "Mix";
+    lv2:shortName "Mix";
+    lv2:default 100;
+    lv2:minimum 0;
+    lv2:maximum 100;
+    units:unit units:pc;
+],
+[
+    a lv2:ControlPort, lv2:OutputPort;
+    lv2:index 7;
+    lv2:symbol "latency";
+    lv2:name "Latency";
+    lv2:portProperty lv2:reportsLatency, lv2:integer, epp:notOnGUI;
+    lv2:designation lv2:latency;
+    units:unit units:frame;
+].
