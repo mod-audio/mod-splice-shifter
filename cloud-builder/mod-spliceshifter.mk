@@ -5,7 +5,7 @@
 #
 ######################################
 
-MOD_SPLICESHIFTER_VERSION = 4b1f7b04ca8740ebf9790c96c90f9e15404f1286
+MOD_SPLICESHIFTER_VERSION = 582751caca7081ba7e7c7101c849ee750ea57a9a
 MOD_SPLICESHIFTER_SITE = $(call github,mod-audio,mod-splice-shifter,$(MOD_SPLICESHIFTER_VERSION))
 MOD_SPLICESHIFTER_BUNDLES = mod-spliceshifter.lv2
 
