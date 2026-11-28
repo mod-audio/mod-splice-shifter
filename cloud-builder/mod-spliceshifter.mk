@@ -1,6 +1,6 @@
 ######################################
 #
-# mod-spliceshifter: Splice Shifter, variant SpliceShifter/
+# mod-spliceshifter: Splice Shifter (one plugin, Search switch: Spread / Classic)
 # https://github.com/mod-audio/mod-splice-shifter
 #
 ######################################

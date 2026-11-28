@@ -12,7 +12,7 @@
 
 namespace {
 
-enum Port { IN = 0, OUT, SEMITONES, STEP, BUFFER, TONALITY, MIX, LATENCY, PORT_COUNT };
+enum Port { IN = 0, OUT, SEMITONES, STEP, BUFFER, TONALITY, MIX, LATENCY, SEARCH, PORT_COUNT };
 
 struct Plugin {
   SpliceEngine engine;
@@ -54,6 +54,7 @@ SpliceEngine::Params readParams(const Plugin* p) {
   q.tonalityHz = hz < SpliceEngine::kTonalityOffHz ? hz : 0.0f;
   q.window = SpliceEngine::windowFromIndex(static_cast<int>(std::lround(ctl(p, BUFFER, 1.0f))));
   q.mix = std::fmax(0.0f, std::fmin(1.0f, ctl(p, MIX, 100.0f) * 0.01f));
+  q.spread = ctl(p, SEARCH, 1.0f) > 0.5f;  // 1 Spread (default), 0 Classic
   return q;
 }
 

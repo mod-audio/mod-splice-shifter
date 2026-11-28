@@ -14,6 +14,15 @@
  *   signal and the three best coarse candidates are refined at full rate
  *   (the full-rate coarse pass put 2-3.8 ms into single 128-frame blocks on
  *   the Dwarf);
+ * - fix 1: the onset detector scans its 1 ms history once per cell instead
+ *   of every sample (same output; most of the base cost on the Duo);
+ * - fix 2: a drift search starts up to 16 ms early (never less than the
+ *   original 4 ms) with the same landing range, scores candidates from the
+ *   deep end and waits for those whose audio has not arrived yet, and its
+ *   refine pass is spread with it (lower worst-case blocks);
+ * - Params::spread selects fix 2 (true, "Spread") or the fix 1 search
+ *   ("Classic") at run time; Classic is bit-identical to fix 1, Spread to
+ *   fix 2. A pending search finishes in the mode it started in.
  *
  * MIT License
  *
@@ -77,6 +86,7 @@ public:
     float tonalityHz = 0.0f;  // 0: off (a pure shift)
     Window window = kDefaultWindow;
     float mix = 1.0f;         // 0 dry (held by the floor) .. 1 shifted
+    bool spread = true;       // splice search: true Spread (fix 2), false Classic (fix 1)
   };
 
   SpliceEngine();

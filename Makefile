@@ -1,4 +1,4 @@
-VARIANTS = SpliceShifter SpliceShifterFix1 SpliceShifterFix2
+VARIANTS = SpliceShifter
 
 all:
 	for v in $(VARIANTS); do $(MAKE) -C $$v || exit 1; done

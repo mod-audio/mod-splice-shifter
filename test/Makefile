@@ -1,5 +1,5 @@
 # Offline checks, run on a build machine: `make check` at the top, or
-# `make -C test run V=SpliceShifterFix2`. Needs the LV2 headers (LV2_INC).
+# `make -C test run`. Runs every check in both Search modes. Needs the LV2 headers (LV2_INC).
 V ?= SpliceShifter
 CXX ?= g++
 LV2_INC ?= /usr/include
@@ -17,6 +17,7 @@ splice_test: splice_test.cpp ../$(V)/src/SpliceEngine.cpp ../$(V)/src/SpliceEngi
 run: all
 	@echo "=== $(V) ($(URI))"
 	./splice_test ./plugin.so
+	./splice_test --classic ./plugin.so
 
 clean:
 	rm -f splice_test plugin.so

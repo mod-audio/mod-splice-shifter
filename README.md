@@ -1,4 +1,4 @@
-# Splice Shifter
+# T3K Splice Shifter
 
 A low-latency pitch shifter for guitar and bass as an LV2 plugin for MOD devices: -24 to +24 semitones, stepped
 (transpose) or continuous (whammy), Buffer 20/30/40/60 ms, Tonality and Mix. Reported latency (2 ms + buffer) / 2,
@@ -11,34 +11,41 @@ pick attacks re-sync the tap to the front of the buffer. Their `plugin/docs/pitc
 and the measurements behind it. This repository ports it to LV2 without JUCE and makes it cheaper to run on MOD
 hardware.
 
-## Three variants, side by side
+## Splice search: Spread or Classic
 
-Each directory is a complete plugin with its own URI, so all three can be installed together and compared.
+One plugin, URI `http://moddevices.com/plugins/mod-devel/SpliceShifter`, bundle `mod-spliceshifter.lv2`. The
+**Splice search** control (symbol `Search`) chooses how the next splice point is found:
 
-| Directory / bundle | URI (`http://moddevices.com/plugins/mod-devel/…`) | What it is |
-| --- | --- | --- |
-| `SpliceShifter/` / `mod-spliceshifter.lv2` | `SpliceShifter` | the port, with the lag search's coarse pass on a quarter-rate signal and the three best candidates refined at full rate |
-| `SpliceShifterFix1/` / `mod-spliceshifter-fix1.lv2` | `SpliceShifterFix1` | + the attack detector scans its history once per millisecond instead of every sample: identical output |
-| `SpliceShifterFix2/` / `mod-spliceshifter-fix2.lv2` | `SpliceShifterFix2` | + each splice search starts up to 16 ms early, with the same landing range, so its work is spread thinner |
+| Search | What it is |
+| --- | --- |
+| Spread (default) | each splice search starts up to 16 ms early, with the same landing range, so its work is spread thinner (was the `SpliceShifterFix2` variant) |
+| Classic | the search starts 4 ms early, the refine runs at once (was `SpliceShifterFix1`, itself bit-identical to the first port) |
 
-Measured on a MOD Duo at 128 frames (`rt_check`, budget 2.67 ms per block; plucked notes and chords,
-shifts -12/-5/+7/+12):
+Both share the MOD changes to the port: the lag search's coarse pass runs on a quarter-rate signal with the three
+best candidates refined at full rate, and the attack detector scans its history once per millisecond. A switch takes
+effect from the next splice: a search already running finishes in the mode it started in.
+
+Offline, Classic is bit-identical to the old Fix1 build and Spread to the old Fix2 build (same inputs through both
+binaries, 192 cases each), and the two match each other within 0.4 dB on fast note and chord changes and on the
+steady-note pitch tables. Release 0.2 is a calibration beta: both searches are in so they can be compared by ear.
+
+Measured on a MOD Duo at 128 frames with the separate variant builds (`rt_check`, budget 2.67 ms per block; plucked
+notes and chords, shifts -12/-5/+7/+12):
 
 | | average | 99th percentile, 30 ms buffer | 99th percentile, 60 ms buffer |
 | --- | --- | --- | --- |
-| SpliceShifter | 1.0-1.2 ms | 2.1-2.4 ms | 3.0 ms (overruns) |
-| SpliceShifterFix1 | 0.3-0.5 ms | 1.7-2.0 ms | 2.4-2.6 ms |
-| SpliceShifterFix2 | 0.3 ms | 0.8-0.9 ms | 1.6-1.8 ms |
+| first port | 1.0-1.2 ms | 2.1-2.4 ms | 3.0 ms (overruns) |
+| Classic | 0.3-0.5 ms | 1.7-2.0 ms | 2.4-2.6 ms |
+| Spread | 0.3 ms | 0.8-0.9 ms | 1.6-1.8 ms |
 
-Offline, Fix1 is bit-identical to SpliceShifter; Fix2 matches them within 0.4 dB on fast note and chord changes and
-on the steady-note pitch tables.
+The three variant directories of the first publication are in commit `4b1f7b0`.
 
 ## Build
 
-- MOD Cloud Builder (<https://builder.mod.audio/buildroot>): upload one of the `.mk` files in `cloud-builder/`.
+- MOD Cloud Builder (<https://builder.mod.audio/buildroot>): upload `cloud-builder/mod-spliceshifter.mk`.
 - mod-plugin-builder: the same `.mk` files work as packages.
-- Locally: `make` (any directory or the top), `make install INSTALL_PATH=...`.
-- Tests: `make check` runs `test/` against every variant (needs the LV2 headers, `LV2_INC=...`).
+- Locally: `make` (top or `SpliceShifter/`), `make install INSTALL_PATH=...`.
+- Tests: `make check` runs `test/` in both Search modes, plus switching while playing (needs the LV2 headers, `LV2_INC=...`).
 
 ## Licence
 

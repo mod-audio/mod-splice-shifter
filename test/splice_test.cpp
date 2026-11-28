@@ -15,6 +15,7 @@
 
 static const double kRate = 48000.0;
 static int failures = 0;
+static bool gSpread = true;  // splice search under test: Spread (default) or Classic (--classic)
 #define CHECK(cond, ...)                         \
   do {                                           \
     if (!(cond)) {                               \
@@ -30,9 +31,11 @@ static std::vector<float> sine(double hz, double seconds, float amp = 0.25f) {
   return v;
 }
 
+// spread: -1 the mode under test (gSpread), 0 Classic, 1 Spread.
 static std::vector<float> runEngine(const std::vector<float>& in, SpliceEngine::Params p, int block,
-                                    double* worstBlockUs = nullptr) {
+                                    double* worstBlockUs = nullptr, int spread = -1) {
   SpliceEngine e;
+  p.spread = spread < 0 ? gSpread : spread != 0;
   e.setParams(p);
   e.prepare(kRate);
   e.setEnabled(true);
@@ -189,6 +192,7 @@ static void sweep() {
   auto in = sine(196.0, 6.0);
   SpliceEngine e;
   SpliceEngine::Params p;
+  p.spread = gSpread;
   e.prepare(kRate);
   e.setEnabled(true);
   bool finite = true;
@@ -209,6 +213,85 @@ static void sweep() {
   CHECK(finite && peak < 1.0f, "sweep: finite %d peak %.2f", finite, peak);
 }
 
+
+// Plucked notes and chords: a decaying tone pair with a noise pick every
+// `every` seconds, so attacks, drift splices and onset re-syncs all happen.
+static std::vector<float> plucks(double seconds, double every, double root) {
+  std::mt19937 rng(3);
+  std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+  std::vector<float> v(static_cast<size_t>(seconds * kRate), 0.0f);
+  const size_t period = static_cast<size_t>(every * kRate);
+  for (size_t i = 0; i < v.size(); ++i) {
+    const size_t k = i % period, n = i / period;
+    const double t = k / kRate, f = root * (n % 2 ? 1.5 : 1.0);
+    v[i] = static_cast<float>(0.25 * std::exp(-2.0 * t) * (std::sin(2.0 * M_PI * f * t) + 0.4 * std::sin(2.0 * M_PI * 1.26 * f * t)));
+    if (k < 120) v[i] += 0.3f * ud(rng) * (1.0f - k / 120.0f);
+  }
+  return v;
+}
+
+// Largest sample-to-sample step after the first 0.2 s: a click shows up here.
+static float maxStep(const std::vector<float>& x) {
+  float m = 0.0f;
+  for (size_t i = static_cast<size_t>(0.2 * kRate); i < x.size(); ++i) m = std::max(m, std::fabs(x[i] - x[i - 1]));
+  return m;
+}
+
+static void switchWhilePlaying() {
+  std::printf("\n== Search switched while playing (every 37-163 ms, mid-search included): steps vs either mode alone ==\n");
+  std::mt19937 rng(11);
+  std::uniform_int_distribution<int> gap(14, 61);  // blocks of 128: 37-163 ms
+  int runs = 0;
+  for (int w = 0; w < SpliceEngine::kNumWindows; ++w)
+    for (int st : {-24, -12, -5, 7, 12, 24}) {
+      SpliceEngine::Params p;
+      p.semitones = static_cast<float>(st);
+      p.window = SpliceEngine::windowFromIndex(w);
+      for (double hz : {82.41, 196.0}) {
+        // A held tone shows a click plainly; plucks exercise onsets and searches.
+        for (int material = 0; material < 2; ++material) {
+          const auto in = material ? plucks(4.0, 0.35, hz) : sine(hz, 4.0);
+          const auto a = runEngine(in, p, 128, nullptr, 1);
+          const auto b = runEngine(in, p, 128, nullptr, 0);
+          SpliceEngine e;
+          e.setParams(p);
+          e.prepare(kRate);
+          e.setEnabled(true);
+          std::vector<float> o = in;
+          bool spread = true;
+          int next = gap(rng);
+          for (size_t pos = 0, blk = 0; pos < o.size(); pos += 128, ++blk) {
+            if (static_cast<int>(blk) == next) {
+              spread = !spread;
+              next += gap(rng);
+            }
+            p.spread = spread;
+            e.setParams(p);
+            float* ch[1] = {o.data() + pos};
+            e.process(ch, 1, static_cast<int>(std::min<size_t>(128, o.size() - pos)));
+          }
+          bool finite = true;
+          for (float v : o) finite = finite && std::isfinite(v);
+          const float alone = std::max(maxStep(a), maxStep(b)), sw = maxStep(o);
+          CHECK(finite, "switch window %d %+d st %.0f Hz: non-finite", w, st, hz);
+          // A dropped search is re-planned late (the tap overshoots by the
+          // lead), never a jump: the switched run steps no harder than
+          // either mode alone, with a small allowance.
+          CHECK(sw <= alone * 1.25f + 0.01f, "switch window %d %+d st %.0f Hz %s: step %.3f vs %.3f alone", w, st, hz,
+                material ? "plucks" : "tone", sw, alone);
+          if (!material) {
+            const double outHz = hz * std::pow(2.0, st / 12.0);
+            const bool judged = !(w == 0 && hz < 100.0);  // as pitchTable: no E2 judgement on the 20 ms buffer
+            const Tone t = analyse(o, outHz);
+            if (judged) CHECK(std::fabs(1200.0 * std::log2(t.hz / outHz)) < 5.0, "switch window %d %+d st: pitch", w, st);
+          }
+          ++runs;
+        }
+      }
+    }
+  std::printf("  %d runs done\n", runs);
+}
+
 static void lv2Binary(const char* path) {
   std::printf("\n== LV2 binary %s ==\n", path);
   void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -221,6 +304,7 @@ static void lv2Binary(const char* path) {
   const LV2_Feature* features[] = {nullptr};
   LV2_Handle h = d->instantiate(d, kRate, "", features);
   float semis = -12.0f, step = 1.0f, buffer = 1.0f, tonality = 20000.0f, mix = 100.0f, latency = -1.0f;
+  float search = gSpread ? 1.0f : 0.0f;
   std::vector<float> in = sine(220.0, 3.0), out(in.size());
   d->connect_port(h, 0, nullptr);
   d->connect_port(h, 1, nullptr);
@@ -230,6 +314,7 @@ static void lv2Binary(const char* path) {
   d->connect_port(h, 5, &tonality);
   d->connect_port(h, 6, &mix);
   d->connect_port(h, 7, &latency);
+  d->connect_port(h, 8, &search);
   d->activate(h);
   for (size_t pos = 0; pos < in.size(); pos += 128) {
     d->connect_port(h, 0, in.data() + pos);
@@ -258,6 +343,12 @@ static void lv2Binary(const char* path) {
 }
 
 int main(int argc, char** argv) {
+  const char* binary = nullptr;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--classic") == 0) gSpread = false;
+    else binary = argv[i];
+  }
+  std::printf("Splice search: %s\n", gSpread ? "Spread" : "Classic");
   pitchTable(SpliceEngine::Window::ms30, "30 ms (default)");
   pitchTable(SpliceEngine::Window::ms20, "20 ms (guitar)");
   blockInvariance();
@@ -265,8 +356,9 @@ int main(int argc, char** argv) {
   sweep();
   double worstUs = 0.0;
   robustness(&worstUs);
+  if (gSpread) switchWhilePlaying();  // switches both ways: run once
   std::printf("\n== this machine: worst 128-sample block %.1f us (budget 2667 us) ==\n", worstUs);
-  if (argc > 1) lv2Binary(argv[1]);
+  if (binary) lv2Binary(binary);
   std::printf("\n%s (%d failures)\n", failures ? "FAILED" : "ALL PASS", failures);
   return failures ? 1 : 0;
 }

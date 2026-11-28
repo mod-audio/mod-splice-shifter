@@ -124,6 +124,16 @@ constexpr double kUpshiftLandShare = 0.5;
 // pending search: the landing moves by at most the change times the lead,
 // ~20 samples, which the landing range's margins cover.
 constexpr double kSearchKeepRatio = 0.1;
+// MOD port (fix 2): a drift search starts as early as the tap's remaining
+// distance to the trigger allows, up to this long, never shorter than the
+// lead above. The landing range is still planned with the short lead, so the
+// geometry (and every landing) is the original's; only the work is spread
+// thinner: at 128 frames the 4 ms lead put up to two thirds of a search into
+// one block (2-3.8 ms on the Dwarf). Its refine pass is spread with it.
+constexpr double kSearchLeadLongMs = 16.0;
+// A pending search survives a pitch change while its landing moves by no
+// more than this (the original's 0.1 ratio over a 4 ms lead, ~20 samples).
+constexpr double kSearchKeepSamples = 20.0;
 // Power and tonality blends, the same length as the image decks'
 // (kDeckFadeSeconds): every transition passes through a mix, never a jump.
 constexpr double kBlendSeconds = 0.025;
@@ -225,6 +235,7 @@ struct SpliceEngine::Impl {
   int dMin = 0, dMax = 0, corrLen = 0;
   int fadeLen = 0, fadeMaxLen = 0, fadeMinLen = 0, fadeLo = 0, fadeHi = 0, onsetFadeLen = 0;
   int onsetSpan = 0, refractory = 0, cellLen = 1, coarseStep = 1, searchLead = 1, searchLeadNow = 1;
+  int searchLeadLong = 1;
 
   // Read taps (absolute positions) and the crossfade between them. fadeNcc
   // is how well the two correlate, which sets the fade's gain law.
@@ -242,6 +253,17 @@ struct SpliceEngine::Impl {
   struct Search {
     bool active = false, ready = false;
     int lo = 0, hi = 0, next = 0, perSample = 1;
+    int lead = 0;  // samples the search is spread over (0: at once)
+    // The mode it was planned in (Params::spread): a search finishes the way
+    // it started, a Search switch applies from the next one.
+    bool spread = true;
+    // Refine pass, stepped like the coarse one (fix 2): full-rate candidates
+    // cost coarseStep units each, a coarse one costs 1.
+    static constexpr int kMaxRefine = 3 * 31;
+    int refineD[kMaxRefine] = {};
+    int nRefine = 0, nextRefine = 0, nTop = 3;
+    bool refining = false;
+    int credit = 0;
     double bestScore = -1e9, bestNcc = 0.0;
     int bestDelay = 0;
     int64_t now0 = 0, a0 = 0;
@@ -262,6 +284,8 @@ struct SpliceEngine::Impl {
   std::array<float, kHistoryCells> minHist{}, maxHist{};
   double minAcc = 1e9, maxAcc = 0.0;
   int64_t lastOnset = 0;
+  int64_t cachedCell = -1;
+  double cachedMin = 1e9, cachedMax = 0.0;
 
   // Tonality: LR4 crossover after the shifter, the low band from the
   // shifted signal and the high band from the dry (delayed by the floor so
@@ -355,6 +379,7 @@ struct SpliceEngine::Impl {
     minAcc = 1e9;
     maxAcc = 0.0;
     lastOnset = -(1 << 30);
+    cachedCell = -1;
   }
 
   // Normalised cross-correlation of the reference with the corrLen control
@@ -416,10 +441,22 @@ struct SpliceEngine::Impl {
     search.a0 = static_cast<int64_t>(std::floor(rA));
     search.lo = lo;
     search.hi = std::max(lo, hi);
-    search.next = lo;
-    if (coarseStep > 1) {
-      // Coarse grid on the decimated samples: (now0 - d) a multiple of D.
-      search.next = lo + static_cast<int>((search.now0 - lo) % coarseStep);
+    search.spread = params.spread;
+    // Fix 2: scored from the deep end toward the write head. An early
+    // downshift search has candidates whose audio arrives during the search
+    // (negative delays from now0); they come last and wait for it (see
+    // available()), so the landing range is never cut short.
+    if (search.spread) {
+      search.next = search.hi;
+      if (coarseStep > 1) {
+        // Coarse grid on the decimated samples: (now0 - d) a multiple of D.
+        const int64_t m = ((search.now0 - search.hi) % coarseStep + coarseStep) % coarseStep;
+        search.next = search.hi - static_cast<int>(m);
+      }
+    } else {
+      // Classic (fix 1): scored from the write head toward the deep end.
+      search.next = lo;
+      if (coarseStep > 1) search.next = lo + static_cast<int>((search.now0 - lo) % coarseStep);
     }
     search.bestScore = -1e9;
     search.bestDelay = lo;
@@ -443,8 +480,20 @@ struct SpliceEngine::Impl {
         refDecXX += static_cast<double>(refDec[static_cast<size_t>(j)]) * refDec[static_cast<size_t>(j)];
       }
     }
+    search.lead = lead;
+    search.nTop = lead > 0 ? Search::kTop : 1;  // an onset re-sync runs at once: refine its best only
+    search.refining = false;
+    search.nRefine = search.nextRefine = 0;
+    search.credit = 0;
     const int candidates = (search.hi - search.lo) / coarseStep + 1;
-    search.perSample = lead > 0 ? (candidates + lead - 1) / lead : candidates;
+    if (!search.spread) {
+      // Classic: coarse candidates spread over the lead, the refine at once.
+      search.perSample = lead > 0 ? (candidates + lead - 1) / lead : candidates;
+      return;
+    }
+    const int refineUnits = coarseStep > 1 ? search.nTop * (2 * coarseStep - 1) * coarseStep : 0;
+    const int units = candidates + refineUnits;
+    search.perSample = lead > 0 ? (units + lead - 1) / lead : units;
   }
 
   void consider(int d, bool coarse = false) {
@@ -472,9 +521,65 @@ struct SpliceEngine::Impl {
     }
   }
 
-  // Scores up to `count` coarse candidates; on the last one refines to the
-  // sample around the best and publishes the jump.
-  void stepSearch(int count) {
+  // Spends `units` of work: coarse candidates first (1 unit each), then the
+  // full-rate refine around the best coarse ones (coarseStep units each,
+  // the best themselves included: coarse scores came from the decimated
+  // signal); publishes the jump when both are done.
+  // A candidate's window ends at now0 - d; it can be scored once that
+  // sample's predecessor is written.
+  bool available(int d) const { return search.now0 - d <= written; }
+
+  void stepSearch(int units) {
+    if (!search.spread) {
+      stepSearchClassic(units);
+      return;
+    }
+    // Credit saved while waiting for audio is capped, so a wait never turns
+    // into a burst.
+    search.credit = std::min(search.credit + units, 4 * search.perSample);
+    while (!search.refining && search.credit > 0 && search.next >= search.lo) {
+      if (!available(search.next)) return;
+      consider(search.next, coarseStep > 1);
+      search.next -= coarseStep;
+      --search.credit;
+    }
+    if (!search.refining && search.next < search.lo) {
+      search.refining = true;
+      search.nRefine = search.nextRefine = 0;
+      if (coarseStep > 1) {
+        for (int k = 0; k < search.nTop; ++k) {
+          if (search.topScore[k] < -1e8) continue;
+          const int c = search.topDelay[k];
+          bool dup = false;
+          for (int m = 0; m < k; ++m) dup = dup || search.topDelay[m] == c;
+          if (dup) continue;
+          for (int d = std::max(search.lo, c - coarseStep + 1); d <= std::min(search.hi, c + coarseStep - 1); ++d) {
+            bool seen = false;
+            for (int m = 0; m < search.nRefine; ++m) seen = seen || search.refineD[m] == d;
+            if (!seen && search.nRefine < Search::kMaxRefine) search.refineD[search.nRefine++] = d;
+          }
+        }
+        search.bestScore = -1e9;
+      }
+    }
+    if (search.refining) {
+      while (search.credit > 0 && search.nextRefine < search.nRefine) {
+        if (!available(search.refineD[search.nextRefine])) return;
+        consider(search.refineD[search.nextRefine++]);
+        search.credit -= coarseStep;
+      }
+      if (search.nextRefine >= search.nRefine) {
+        search.resultJump = (search.now0 - search.bestDelay) - search.a0;
+        search.active = false;
+        search.ready = true;
+        search.credit = 0;
+      }
+    }
+  }
+
+  // Classic (fix 1): scores up to `count` coarse candidates; on the last one
+  // refines to the sample around the best and publishes the jump.
+  void stepSearchClassic(int count) {
     while (count-- > 0 && search.next <= search.hi) {
       consider(search.next, coarseStep > 1);
       search.next += coarseStep;
@@ -539,12 +644,19 @@ struct SpliceEngine::Impl {
     }
     minAcc = std::min(minAcc, eHf);
     maxAcc = std::max(maxAcc, eHf);
-    double recentMin = 1e9, recentMax = 0.0;
-    for (int back = kHistorySkipCells; back < kHistoryCells; ++back) {
-      const auto c = static_cast<size_t>((cellNow - back + 4 * kHistoryCells) % kHistoryCells);
-      recentMin = std::min(recentMin, static_cast<double>(minHist[c]));
-      recentMax = std::max(recentMax, static_cast<double>(maxHist[c]));
+    // MOD port: the history only changes when a 1 ms cell is committed (or an
+    // attack refills it), so its min/max is scanned once per cell, not every
+    // sample (it was most of the engine's base cost on the Duo). Same result.
+    if (cellNow != cachedCell) {
+      cachedCell = cellNow;
+      cachedMin = 1e9; cachedMax = 0.0;
+      for (int back = kHistorySkipCells; back < kHistoryCells; ++back) {
+        const auto c = static_cast<size_t>((cellNow - back + 4 * kHistoryCells) % kHistoryCells);
+        cachedMin = std::min(cachedMin, static_cast<double>(minHist[c]));
+        cachedMax = std::max(cachedMax, static_cast<double>(maxHist[c]));
+      }
     }
+    const double recentMin = cachedMin, recentMax = cachedMax;
     return eHf > 1e-7 && eHf > recentMin * kOnsetOverMin && eHf > recentMax * kOnsetOverMax;
   }
 };
@@ -562,15 +674,19 @@ void SpliceEngine::prepare(double sampleRate) {
   s.onsetSpan = static_cast<int>(sampleRate * kOnsetSpanMs * 0.001);
   s.refractory = static_cast<int>(sampleRate * kRefractoryMs * 0.001);
   s.searchLead = std::max(1, static_cast<int>(sampleRate * kSearchLeadMs * 0.001));
+  s.searchLeadLong = std::max(s.searchLead, static_cast<int>(sampleRate * kSearchLeadLongMs * 0.001));
   s.cellLen = std::max(1, static_cast<int>(sampleRate * 0.001));
-  s.coarseStep = std::max(1, static_cast<int>(std::lround(sampleRate / kCoarseStepRate)));
+  s.coarseStep = std::min(16, std::max(1, static_cast<int>(std::lround(sampleRate / kCoarseStepRate))));
   s.hpA = std::exp(-2.0 * sp::kPi * kDetectorHpfHz / sampleRate);
   s.smoothA = std::exp(-1.0 / (sampleRate * kDetectorSmoothMs * 0.001));
   // Rings hold the largest window plus the correlation reach behind the
   // farthest candidate and the overshoot of a late search and of a
   // downshift tap running deeper through the longest fade.
   const int maxCorr = static_cast<int>(sampleRate * kMaxCorrMs * 0.001);
-  const int reach = windowSamples(Window::ms60, sampleRate) + maxCorr + s.fadeMaxLen + 2 * s.searchLead + 64;
+  // Fix 2: an early upshift search scores candidates up to 3 x the long
+  // lead deeper (+24 drifts three samples a sample).
+  const int reach = windowSamples(Window::ms60, sampleRate) + maxCorr + s.fadeMaxLen + 2 * s.searchLead +
+                    3 * (s.searchLeadLong + 4) + 64;
   for (auto& r : s.rings) r.init(reach);
   s.control.init(reach);
   s.controlDec.init(reach / s.coarseStep + 8);
@@ -627,6 +743,10 @@ void SpliceEngine::setParams(const Params& p) {
     s.applyWindow();
     s.search = Impl::Search{};
   }
+  // A Search switch only changes how the next search is planned: a pending
+  // one finishes in its own mode. Dropping it would re-plan the splice late,
+  // and an upshift tap would overrun toward the write head (a click).
+  s.params.spread = p.spread;
   // Exact compare on purpose: this is a parameter value, and a change of
   // any size must reach the engine.
   if (!sp::exactlyEqual(p.semitones, s.params.semitones)) {
@@ -640,7 +760,8 @@ void SpliceEngine::setParams(const Params& p) {
     // end without one. A direction flip or a big jump would land the tap
     // off the buffer, so those start over.
     const auto direction = [](double r) { return r > 1.0 ? 1 : r < 1.0 ? -1 : 0; };
-    if (direction(ratio) != direction(s.ratio) || std::abs(ratio - s.ratio) > kSearchKeepRatio)
+    if (direction(ratio) != direction(s.ratio) || std::abs(ratio - s.ratio) > kSearchKeepRatio ||
+        (s.search.spread && std::abs(ratio - s.ratio) * (s.search.lead + 4) > kSearchKeepSamples))
       s.search = Impl::Search{};
     s.ratio = ratio;
     s.updateFadeRange();
@@ -673,6 +794,13 @@ void SpliceEngine::process(float* const* channels, int numChannelsIn, int numSam
   // An upshift fade always runs fadeHi (fadeLo meets it there); a downshift
   // one is planned for the shortest and gets whatever room the landing has.
   const int fadeDrift = static_cast<int>(std::ceil(drift * (ratio > 1.0 ? s.fadeHi : s.fadeMinLen)));
+  // Fix 2: the lead a drift search gets when the tap is `samplesLeft` from
+  // its trigger: as long as that allows (less the 4-sample pad), between the
+  // short and the long lead.
+  const auto earlyLead = [&s](double samplesLeft) {
+    const int left = static_cast<int>(std::floor(samplesLeft)) - 4;
+    return std::max(s.searchLeadNow, std::min(s.searchLeadLong, left));
+  };
 
   for (int i = 0; i < numSamples; ++i) {
     const int64_t now = s.written++;
@@ -715,6 +843,7 @@ void SpliceEngine::process(float* const* channels, int numChannelsIn, int numSam
         s.minHist.fill(static_cast<float>(s.eHf));
         s.maxHist.fill(static_cast<float>(s.eHf));
         s.minAcc = s.maxAcc = s.eHf;
+        s.cachedCell = -1;
       } else if (ratio < 1.0) {
         // Drift splice, downshift: the tap falls back toward dMax. The
         // search is planned a lead early; a candidate that will have delay
@@ -722,9 +851,22 @@ void SpliceEngine::process(float* const* channels, int numChannelsIn, int numSam
         // candidate range is the landing range shifted toward the head.
         // If the plan is late (the ratio or window just changed) the tap
         // simply overshoots dMax by the lead; the rings have the room.
-        if (!s.search.active && !s.search.ready && delay >= s.dMax - leadDrift) {
-          const int lo = std::max(4, landLo - leadDriftI);
-          s.beginSearch(lo, std::max(lo, landHi - leadDriftI), s.searchLeadNow);
+        // Fix 2: start up to the long lead early; the lead is what the tap's
+        // distance to dMax leaves, never less than the short one, and the
+        // candidates shift by the drift over exactly that lead.
+        if (!s.search.active && !s.search.ready) {
+          if (s.params.spread) {
+            if (delay >= s.dMax - drift * (s.searchLeadLong + 4)) {
+              const int lead = earlyLead((static_cast<double>(s.dMax) - delay) / drift);
+              const int shift = static_cast<int>(std::ceil(drift * (lead + 4)));
+              const int lo = landLo - shift;  // may be ahead of the write head: scored last, when it has arrived
+              s.beginSearch(lo, std::max(lo, landHi - shift), lead);
+            }
+          } else if (delay >= s.dMax - leadDrift) {
+            // Classic: the short lead only.
+            const int lo = std::max(4, landLo - leadDriftI);
+            s.beginSearch(lo, std::max(lo, landHi - leadDriftI), s.searchLeadNow);
+          }
         }
         if (s.search.ready && delay >= s.dMax) {
           // The destination keeps drifting deeper while it fades in, so
@@ -738,8 +880,17 @@ void SpliceEngine::process(float* const* channels, int numChannelsIn, int numSam
         // Upshift: the tap gains on the write head toward the guard; the
         // candidates sit deeper than where they will land. The guard
         // already leaves room for the longest fade.
-        if (!s.search.active && !s.search.ready && delay <= guard + leadDrift)
-          s.beginSearch(landLo + leadDriftI, landHi + leadDriftI, s.searchLeadNow);
+        if (!s.search.active && !s.search.ready) {
+          if (s.params.spread) {
+            if (delay <= guard + drift * (s.searchLeadLong + 4)) {
+              const int lead = earlyLead((delay - static_cast<double>(guard)) / drift);
+              const int shift = static_cast<int>(std::ceil(drift * (lead + 4)));
+              s.beginSearch(landLo + shift, landHi + shift, lead);
+            }
+          } else if (delay <= guard + leadDrift) {
+            s.beginSearch(landLo + leadDriftI, landHi + leadDriftI, s.searchLeadNow);  // Classic
+          }
+        }
         if (s.search.ready && delay <= guard) s.startFade(s.search.resultJump, s.fadeFor(s.search.bestNcc, s.fadeHi));
       }
     }
